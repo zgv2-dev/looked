@@ -26,9 +26,11 @@
                       Advertise="yes" />
           </File>
         </Component>
-        <Component Id="FontLicenses">
+        <Component Id="InterLicense">
           <File Id="InterLicense" Source="assets\fonts\Inter-OFL.txt" KeyPath="yes" />
-          <File Id="MonoLicense" Source="assets\fonts\JetBrainsMono-OFL.txt" />
+        </Component>
+        <Component Id="MonoLicense">
+          <File Id="MonoLicense" Source="assets\fonts\JetBrainsMono-OFL.txt" KeyPath="yes" />
         </Component>
       </Directory>
     </StandardDirectory>
@@ -36,7 +38,8 @@
 
     <Feature Id="Main" Title="looked">
       <ComponentRef Id="MainExecutable" />
-      <ComponentRef Id="FontLicenses" />
+      <ComponentRef Id="InterLicense" />
+      <ComponentRef Id="MonoLicense" />
     </Feature>
   </Package>
 </Wix>
