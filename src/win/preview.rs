@@ -95,8 +95,8 @@ unsafe fn bitmap_pixels(hbmp: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
             return None;
         }
         // Thumbnails of opaque images often come back with alpha all zero.
-        if buf.chunks_exact(4).all(|p| p[3] == 0) {
-            buf.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+        if buf.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+            buf.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255);
         }
         Some((w as u32, h as u32, buf))
     }
