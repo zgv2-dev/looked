@@ -1,0 +1,42 @@
+<!-- WiX v5 package for looked. Built in CI with: wix build -arch x64 -d Version=X.Y.Z -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="looked"
+           Manufacturer="looked"
+           Version="$(Version)"
+           UpgradeCode="99D05843-28A0-44D3-9B25-2E04EFA1896B"
+           Scope="perMachine"
+           Compressed="yes">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of looked is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="looked.ico" SourceFile="assets\looked.ico" />
+    <Property Id="ARPPRODUCTICON" Value="looked.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/zgv2-dev/looked" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="looked">
+        <Component Id="MainExecutable">
+          <File Id="LookedExe" Source="target\release\looked.exe" KeyPath="yes">
+            <Shortcut Id="StartMenuShortcut"
+                      Directory="ProgramMenuFolder"
+                      Name="looked"
+                      Description="Fast, custom-drawn file explorer"
+                      WorkingDirectory="INSTALLFOLDER"
+                      Icon="looked.ico"
+                      Advertise="yes" />
+          </File>
+        </Component>
+        <Component Id="FontLicenses">
+          <File Id="InterLicense" Source="assets\fonts\Inter-OFL.txt" KeyPath="yes" />
+          <File Id="MonoLicense" Source="assets\fonts\JetBrainsMono-OFL.txt" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main" Title="looked">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="FontLicenses" />
+    </Feature>
+  </Package>
+</Wix>
