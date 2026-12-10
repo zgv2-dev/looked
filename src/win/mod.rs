@@ -14,11 +14,13 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
@@ -46,6 +48,11 @@ use text::TextSystem;
 
 const WM_WAKE: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_SETTINGCHANGE: u32 = 0x001A;
+const WM_THEMECHANGED: u32 = 0x031A;
+const WM_DWMCOMPOSITIONCHANGED: u32 = 0x031E;
+/// Handlers slower than this are written to the log, to catch UI-thread stalls.
+const SLOW_MESSAGE_MS: u128 = 200;
 const TIMER_RETRY_RENDERER: usize = 1;
 static NEXT_PIXELS_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -83,7 +90,7 @@ struct State {
     dpi: u32,
     results_tx: Sender<Msg>,
     results_rx: Receiver<Msg>,
-    preview_tx: Sender<preview::Request>,
+    previews: preview::Previews,
     wake: Wake,
     tracking_mouse: bool,
     high_surrogate: Option<u16>,
@@ -128,7 +135,59 @@ fn invalidate(hwnd: HWND) {
     }
 }
 
+/// Live acrylic behind the window (Windows 11 22H2+), unless the user turned transparency
+/// effects off. The swap chain is premultiplied and the scene leaves its background partly
+/// transparent, so DWM's blur of whatever is behind the window shows through.
+/// Returns whether the backdrop is active; otherwise the UI draws an opaque background.
+fn update_backdrop(hwnd: HWND) -> bool {
+    let want = transparency_enabled();
+    let kind = if want { DWMSBT_TRANSIENTWINDOW } else { DWMSBT_NONE };
+    unsafe {
+        let ok = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, (&raw const kind).cast(), size_of_val(&kind) as u32).is_ok();
+        let active = want && ok;
+        // -1 margins extend the DWM frame (and its backdrop) over the whole window; otherwise
+        // a 1px margin just keeps the shadow on the borderless window.
+        let margins = if active {
+            MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 }
+        } else {
+            MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 }
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        active
+    }
+}
+
+/// Settings › Personalization › Colors › Transparency effects.
+fn transparency_enabled() -> bool {
+    let mut value = 1u32;
+    let mut size = size_of::<u32>() as u32;
+    unsafe {
+        let _ = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("EnableTransparency"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&mut size),
+        );
+    }
+    value != 0
+}
+
+/// Appends a line to `%LOCALAPPDATA%\looked\looked.log`.
+pub fn log(line: &str) {
+    use std::io::Write;
+    let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("looked")) else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("looked.log")) {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let _ = writeln!(f, "[{secs}] {line}");
+    }
+}
+
 pub fn run() -> Result<()> {
+    std::panic::set_hook(Box::new(|info| log(&format!("panic: {info}"))));
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -174,8 +233,7 @@ pub fn run() -> Result<()> {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), 4);
         let corner = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const corner).cast(), size_of_val(&corner) as u32);
-        // Keeps DWM's shadow on the borderless window.
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 });
+        let backdrop = update_backdrop(hwnd);
 
         let dpi = GetDpiForWindow(hwnd).max(96);
         let mut rc = RECT::default();
@@ -186,13 +244,13 @@ pub fn run() -> Result<()> {
         let renderer = Renderer::new(hwnd, pw, ph, dpi as f32).ok();
 
         let (results_tx, results_rx) = mpsc::channel();
-        let (preview_tx, preview_rx) = mpsc::channel();
         let wake = Wake { hwnd: hwnd.0 as isize, pending: Arc::new(AtomicBool::new(false)) };
-        preview::spawn(preview_rx, results_tx.clone(), wake.clone());
+        let previews = preview::Previews::new(results_tx.clone(), wake.clone());
 
         let mut app = App::new(fs::places(), fs::today());
         let scale = dpi as f32 / 96.0;
         app.scale = scale;
+        app.backdrop = backdrop;
         app.size = (pw as f32 / scale, ph as f32 / scale);
         let first = app.navigate(fs::home());
 
@@ -206,7 +264,7 @@ pub fn run() -> Result<()> {
                 dpi,
                 results_tx: results_tx.clone(),
                 results_rx,
-                preview_tx,
+                previews,
                 wake: wake.clone(),
                 tracking_mouse: false,
                 high_surrogate: None,
@@ -243,20 +301,20 @@ pub fn run() -> Result<()> {
 fn apply(hwnd: HWND, effects: Vec<Effect>) {
     for fx in effects {
         match fx {
-            Effect::List { generation, path } => {
+            Effect::List { generation, path, sort } => {
                 if let Some((tx, wake)) = with_state(|s| (s.results_tx.clone(), s.wake.clone())) {
                     std::thread::Builder::new()
                         .name("looked-list".into())
                         .spawn(move || {
-                            let _ = tx.send(Msg::Listing(fs::list_dir(generation, path)));
+                            let _ = tx.send(Msg::Listing(fs::list_dir(generation, path, sort)));
                             wake.wake();
                         })
                         .ok();
                 }
             }
-            Effect::Open(path) => fs::open(&path),
+            Effect::Open(path) => fs::open(path),
             Effect::Preview { id, path, kind } => {
-                with_state(|s| s.preview_tx.send(preview::Request { id, path, kind }).ok());
+                with_state(|s| s.previews.request(preview::Request { id, path, kind }));
             }
             Effect::Minimize => unsafe {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
@@ -366,6 +424,17 @@ fn resize_border_hit(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, dpi: u32) -> Op
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let start = Instant::now();
+    let result = handle(hwnd, msg, wparam, lparam);
+    let ms = start.elapsed().as_millis();
+    if ms > SLOW_MESSAGE_MS {
+        let path = with_state(|s| s.app.path.clone()).unwrap_or_default();
+        log(&format!("ui thread busy: message 0x{msg:04x} took {ms} ms (folder: {path})"));
+    }
+    result
+}
+
+fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_NCCALCSIZE if wparam.0 != 0 => {
@@ -557,6 +626,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let _ = KillTimer(Some(hwnd), TIMER_RETRY_RENDERER);
                 invalidate(hwnd);
                 LRESULT(0)
+            }
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
+                let active = update_backdrop(hwnd);
+                with_state(|s| s.app.backdrop = active);
+                invalidate(hwnd);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_DESTROY => {
                 PostQuitMessage(0);

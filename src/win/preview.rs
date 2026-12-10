@@ -1,14 +1,19 @@
 //! Preview worker: thumbnails from the shell (Windows' thumbnail cache and handlers) and
 //! image dimensions through WIC, on an MTA thread so the UI never waits.
 
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{GENERIC_READ, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ, ReleaseDC,
 };
 use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory, WICDecodeMetadataCacheOnDemand};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
+};
 use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT};
 use windows::core::HSTRING;
 
@@ -30,28 +35,74 @@ pub struct Done {
 
 const THUMB_PX: i32 = 512;
 
-pub fn spawn(requests: Receiver<Request>, results: Sender<Msg>, wake: Wake) {
+/// A request that has run this long is treated as stuck: its worker is abandoned and a fresh
+/// one takes the next request, so one bad shell extension can't freeze previews for good.
+const STUCK_AFTER: Duration = Duration::from_millis(2500);
+
+/// Owns the current preview worker and replaces it when it gets stuck.
+pub struct Previews {
+    tx: Sender<Request>,
+    busy: Arc<AtomicBool>,
+    last_sent: Instant,
+    results: Sender<Msg>,
+    wake: Wake,
+}
+
+impl Previews {
+    pub fn new(results: Sender<Msg>, wake: Wake) -> Self {
+        let (tx, busy) = spawn(results.clone(), wake.clone());
+        Self { tx, busy, last_sent: Instant::now(), results, wake }
+    }
+
+    pub fn request(&mut self, req: Request) {
+        if self.busy.load(Ordering::Acquire) && self.last_sent.elapsed() > STUCK_AFTER {
+            // Dropping the old sender lets the stuck thread exit once its call returns.
+            let (tx, busy) = spawn(self.results.clone(), self.wake.clone());
+            self.tx = tx;
+            self.busy = busy;
+        }
+        self.last_sent = Instant::now();
+        let _ = self.tx.send(req);
+    }
+}
+
+fn spawn(results: Sender<Msg>, wake: Wake) -> (Sender<Request>, Arc<AtomicBool>) {
+    let (tx, requests) = mpsc::channel::<Request>();
+    let busy = Arc::new(AtomicBool::new(false));
+    let busy_flag = busy.clone();
     std::thread::Builder::new()
         .name("looked-preview".into())
         .spawn(move || {
+            // STA on purpose: apartment-threaded shell objects (thumbnail providers, folder
+            // thumbnailers) must live on this thread. From an MTA thread COM would create them
+            // in the process's main STA, which is the UI thread, and run their work there.
             unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
             }
             let wic: Option<IWICImagingFactory> = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok();
-            while let Ok(mut req) = requests.recv() {
-                // Only the latest selection matters: skip requests that were superseded.
-                while let Ok(newer) = requests.try_recv() {
-                    req = newer;
-                }
-                let pixels = thumbnail(&req.path);
-                let dimensions = if req.kind == Kind::Image { wic.as_ref().and_then(|f| image_size(f, &req.path)) } else { None };
-                if results.send(Msg::Preview(Done { id: req.id, pixels, dimensions })).is_err() {
-                    break;
-                }
-                wake.wake();
-            }
+            run(&requests, &results, &wake, &busy_flag, wic.as_ref());
         })
         .expect("spawn preview thread");
+    (tx, busy)
+}
+
+fn run(requests: &Receiver<Request>, results: &Sender<Msg>, wake: &Wake, busy: &AtomicBool, wic: Option<&IWICImagingFactory>) {
+    while let Ok(mut req) = requests.recv() {
+        // Only the latest selection matters: skip requests that were superseded.
+        while let Ok(newer) = requests.try_recv() {
+            req = newer;
+        }
+        busy.store(true, Ordering::Release);
+        // Folder thumbnails make the shell enumerate the folder's contents, which is slow in
+        // places like AppData; the pane shows a folder icon instead.
+        let pixels = if req.kind == Kind::Folder { None } else { thumbnail(&req.path) };
+        let dimensions = if req.kind == Kind::Image { wic.and_then(|f| image_size(f, &req.path)) } else { None };
+        busy.store(false, Ordering::Release);
+        if results.send(Msg::Preview(Done { id: req.id, pixels, dimensions })).is_err() {
+            break;
+        }
+        wake.wake();
+    }
 }
 
 fn thumbnail(path: &str) -> Option<(u32, u32, Vec<u8>)> {

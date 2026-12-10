@@ -208,7 +208,13 @@ fn svg_preview() {
         entry("a-very-long-file-name-that-should-be-ellipsized-in-the-name-column.txt", false, 18_739, 1, 10, false),
         entry(".gitignore", false, 214, 1, 10, true),
     ];
-    let l = Listing { generation: 1, path: r"C:\Users\Dev\Projects\looked".into(), result: Ok(entries), elapsed_ms: 9.4 };
+    let l = Listing {
+        generation: 1,
+        path: r"C:\Users\Dev\Projects\looked".into(),
+        result: Ok(entries),
+        sort: crate::model::Sort { column: crate::model::Column::Size, ascending: false },
+        elapsed_ms: 9.4,
+    };
     app.listing_done(l);
     app.scale = 1.0;
     let (w, h) = (1280.0, 800.0);

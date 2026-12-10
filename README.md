@@ -37,12 +37,19 @@ Initial MVP. It has:
   placed on the window by DirectComposition. Device loss rebuilds the pipeline on a 250 ms retry timer.
 - **Scene**: each frame the UI emits an immediate-mode scene in DIPs (`src/scene.rs`): rectangles, paths, glows,
   glyph-run text, images and clips, plus hit regions. `src/win/render.rs` replays it with Direct2D.
+- **Glass**: on Windows 11 22H2+ the window asks DWM for its acrylic system backdrop (`DWMWA_SYSTEMBACKDROP_TYPE`)
+  and leaves its background partly transparent, so what's behind the window is blurred live. With transparency
+  effects off, or on older Windows, it falls back to an opaque background.
 - **Text**: Inter and JetBrains Mono are embedded (OFL), so Latin and Ukrainian Cyrillic always render the same.
   Our own single-line layout maps characters to glyphs and draws them with `DrawGlyphRun`; characters the
   embedded fonts lack fall back to system faces.
 - **Engine**: folders are listed in one `FindFirstFileExW` pass (basic info, large fetch) on a worker thread.
   Thumbnails come from `IShellItemImageFactory` on an MTA worker. Results reach the UI through a merged wake
   (an atomic flag plus one posted message), drained once per frame.
+
+Shell calls that can stall (thumbnails, opening files) run on their own STA threads, and a stuck thumbnail worker
+is replaced after 2.5 s. Any UI-thread message that takes over 200 ms is logged to `%LOCALAPPDATA%\looked\looked.log`,
+along with panics.
 
 The code is split into `model` (pure logic, unit tested), `scene`, `ui` (state, layout, input; platform-free)
 and `win` (Win32/COM).

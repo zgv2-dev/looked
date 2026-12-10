@@ -4,6 +4,7 @@
 pub mod icons;
 pub mod style;
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::model::{self, Column, Entry, Kind, LocalTime, Selection, Sort};
@@ -14,9 +15,18 @@ use style::*;
 /// Requests from the UI to the platform layer.
 #[derive(Debug, PartialEq)]
 pub enum Effect {
-    List { generation: u64, path: String },
+    /// List a folder off the UI thread, already sorted by `sort`.
+    List {
+        generation: u64,
+        path: String,
+        sort: Sort,
+    },
     Open(String),
-    Preview { id: u64, path: String, kind: Kind },
+    Preview {
+        id: u64,
+        path: String,
+        kind: Kind,
+    },
     Minimize,
     ToggleMaximize,
     Close,
@@ -66,6 +76,8 @@ pub struct Listing {
     pub generation: u64,
     pub path: String,
     pub result: Result<Vec<Entry>, String>,
+    /// The order the worker already sorted the entries in.
+    pub sort: Sort,
     pub elapsed_ms: f32,
 }
 
@@ -110,9 +122,21 @@ pub struct App {
     pub size: (f32, f32),
     pub scale: f32,
     pub maximized: bool,
+    /// True when DWM draws a live acrylic backdrop behind the (transparent) window.
+    pub backdrop: bool,
     rows_view: Rect,
     type_buffer: String,
     type_time: u64,
+    summary: Summary,
+}
+
+/// Folder totals, computed once per listing instead of every frame.
+#[derive(Default)]
+struct Summary {
+    folders: usize,
+    files: usize,
+    images: usize,
+    bytes: u64,
 }
 
 impl App {
@@ -143,9 +167,11 @@ impl App {
             size: (1280.0, 800.0),
             scale: 1.0,
             maximized: false,
+            backdrop: false,
             rows_view: Rect::default(),
             type_buffer: String::new(),
             type_time: 0,
+            summary: Summary::default(),
         }
     }
 
@@ -164,7 +190,7 @@ impl App {
         self.generation += 1;
         self.path = path.clone();
         self.loading = true;
-        vec![Effect::List { generation: self.generation, path }]
+        vec![Effect::List { generation: self.generation, path, sort: self.sort }]
     }
 
     fn go_back(&mut self) -> Vec<Effect> {
@@ -204,7 +230,10 @@ impl App {
         self.path = listing.path;
         match listing.result {
             Ok(mut entries) => {
-                model::sort_entries(&mut entries, self.sort);
+                // Normally sorted on the worker; re-sort only if the order changed meanwhile.
+                if listing.sort != self.sort {
+                    model::sort_entries(&mut entries, self.sort);
+                }
                 self.entries = entries;
                 self.error = None;
             }
@@ -224,17 +253,33 @@ impl App {
 
     /// Recomputes visible rows, keeping (or restoring) the selection by name.
     fn rebuild_rows(&mut self, select_name: Option<String>) {
-        let keep: Vec<String> = match select_name {
-            Some(n) => vec![n],
+        let keep: HashSet<String> = match select_name {
+            Some(n) => HashSet::from([n]),
             None => self.selection.indices().filter_map(|i| self.rows.get(i)).map(|&e| self.entries[e].name.clone()).collect(),
         };
         self.rows = (0..self.entries.len()).filter(|&i| self.show_hidden || !self.entries[i].hidden).collect();
         self.selection.reset(self.rows.len());
-        for (row, &e) in self.rows.iter().enumerate() {
-            if keep.iter().any(|n| *n == self.entries[e].name) {
-                self.selection.click(row, true, false);
+        if !keep.is_empty() {
+            for (row, &e) in self.rows.iter().enumerate() {
+                if keep.contains(&self.entries[e].name) {
+                    self.selection.click(row, true, false);
+                }
             }
         }
+        let mut sum = Summary::default();
+        for &i in &self.rows {
+            let e = &self.entries[i];
+            if e.is_dir {
+                sum.folders += 1;
+            } else {
+                sum.files += 1;
+                sum.bytes += e.size;
+            }
+            if e.kind == Kind::Image {
+                sum.images += 1;
+            }
+        }
+        self.summary = sum;
     }
 
     fn entry_at(&self, row: usize) -> Option<&Entry> {
@@ -514,16 +559,19 @@ impl App {
     fn draw_background(&self, s: &mut Scene, l: &Layout) {
         let (w, h) = self.size;
         let all = Rect::new(0.0, 0.0, w, h);
-        s.fill(all, 0.0, BG);
-        s.push(Cmd::Glow { cx: w * 0.05, cy: -h * 0.05, rx: w * 0.45, ry: h * 0.55, color: GLOW_TEAL });
-        s.push(Cmd::Glow { cx: w * 0.55, cy: h * 1.08, rx: w * 0.55, ry: h * 0.5, color: GLOW_PURPLE });
-        s.push(Cmd::Glow { cx: w * 1.02, cy: h * 0.8, rx: w * 0.25, ry: h * 0.45, color: GLOW_WARM });
+        // With a live backdrop the window is see-through glass: tint it instead of covering it.
+        let t = if self.backdrop { Tints::GLASS } else { Tints::OPAQUE };
+        s.fill(all, 0.0, BG.with_alpha(t.base));
+        let glow = |c: Color| c.with_alpha(c.a * t.glow);
+        s.push(Cmd::Glow { cx: w * 0.05, cy: -h * 0.05, rx: w * 0.45, ry: h * 0.55, color: glow(GLOW_TEAL) });
+        s.push(Cmd::Glow { cx: w * 0.55, cy: h * 1.08, rx: w * 0.55, ry: h * 0.5, color: glow(GLOW_PURPLE) });
+        s.push(Cmd::Glow { cx: w * 1.02, cy: h * 0.8, rx: w * 0.25, ry: h * 0.45, color: glow(GLOW_WARM) });
         // Glass panels over the glows.
-        s.fill(Rect::new(0.0, 0.0, w, TITLE_H + TOOL_H), 0.0, GLASS_CHROME);
-        s.fill(l.sidebar, 0.0, GLASS_SIDE);
-        s.fill(l.list, 0.0, GLASS_LIST);
+        s.fill(Rect::new(0.0, 0.0, w, TITLE_H + TOOL_H), 0.0, GLASS_CHROME.with_alpha(t.chrome));
+        s.fill(l.sidebar, 0.0, GLASS_SIDE.with_alpha(t.side));
+        s.fill(l.list, 0.0, GLASS_LIST.with_alpha(t.list));
         if l.preview.w > 0.0 {
-            s.fill(l.preview, 0.0, GLASS_SIDE);
+            s.fill(l.preview, 0.0, GLASS_SIDE.with_alpha(t.side));
             s.line(l.preview.x, l.preview.y, l.preview.x, l.preview.bottom(), 1.0, EDGE);
         }
         s.line(0.0, TITLE_H + TOOL_H, w, TITLE_H + TOOL_H, 1.0, EDGE);
@@ -695,10 +743,7 @@ impl App {
         // Header: folder title and summary chips.
         let h = l.header;
         let title = if self.path.is_empty() { "looked".to_string() } else { model::display_name(&self.path) };
-        let folders = self.rows.iter().filter(|&&i| self.entries[i].is_dir).count();
-        let files = self.rows.len() - folders;
-        let images = self.rows.iter().filter(|&&i| self.entries[i].kind == Kind::Image).count();
-        let total: u64 = self.rows.iter().map(|&i| self.entries[i].size).sum();
+        let Summary { folders, files, images, bytes: total } = self.summary;
         let mut chips: Vec<(String, Option<Color>)> =
             vec![(format!("{folders} FOLDERS"), Some(AMBER)), (format!("{files} FILES"), Some(ACCENT))];
         if images > 0 {
@@ -1028,6 +1073,7 @@ mod tests {
             generation: app.generation,
             path: app.path.clone(),
             result: Ok(names.iter().map(|(n, d)| Entry::new((*n).into(), *d)).collect()),
+            sort: Sort { column: Column::Size, ascending: false },
             elapsed_ms: 1.0,
         }
     }
@@ -1036,7 +1082,7 @@ mod tests {
     fn navigate_up_reselects_child() {
         let mut app = App::new(vec![], LocalTime::default());
         let fx = app.navigate(r"C:\Users\Dev".into());
-        assert_eq!(fx, vec![Effect::List { generation: 1, path: r"C:\Users\Dev".into() }]);
+        assert_eq!(fx, vec![Effect::List { generation: 1, path: r"C:\Users\Dev".into(), sort: Sort::default() }]);
         let l = listing(&app, &[("a.txt", false)]);
         app.listing_done(l);
         app.go_up();

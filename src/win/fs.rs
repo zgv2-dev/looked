@@ -8,7 +8,7 @@ use windows::Win32::Storage::FileSystem::{
     FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
     GetVolumeInformationW, WIN32_FIND_DATAW,
 };
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Shell::{
@@ -18,7 +18,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{GUID, HSTRING, PCWSTR, w};
 
-use crate::model::{Entry, LocalTime};
+use crate::model::{Entry, LocalTime, Sort};
 use crate::ui::icons::Icon;
 use crate::ui::{Drive, Listing, Place};
 
@@ -51,10 +51,14 @@ pub fn today() -> LocalTime {
 
 /// One FindFirstFileExW pass (basic info, large fetch): names, sizes, dates and attributes
 /// together, with no per-file stat.
-pub fn list_dir(generation: u64, path: String) -> Listing {
+pub fn list_dir(generation: u64, path: String, sort: Sort) -> Listing {
     let start = Instant::now();
-    let result = read_dir(&path);
-    Listing { generation, path, result, elapsed_ms: start.elapsed().as_secs_f32() * 1000.0 }
+    let result = read_dir(&path).map(|mut entries| {
+        // Sorting big folders (Temp, Packages…) is real work; keep it off the UI thread.
+        crate::model::sort_entries(&mut entries, sort);
+        entries
+    });
+    Listing { generation, path, result, sort, elapsed_ms: start.elapsed().as_secs_f32() * 1000.0 }
 }
 
 fn read_dir(path: &str) -> Result<Vec<Entry>, String> {
@@ -162,9 +166,11 @@ pub fn drives() -> Vec<Drive> {
     out
 }
 
-pub fn open(path: &str) {
-    let p = HSTRING::from(path);
-    unsafe {
-        ShellExecuteW(None, w!("open"), &p, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-    }
+/// Opens a file with its default handler. ShellExecute can block for a long time (slow
+/// handlers, network paths, "Open with" prompts), so it runs on its own STA thread.
+pub fn open(path: String) {
+    let _ = std::thread::Builder::new().name("looked-open".into()).spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        ShellExecuteW(None, w!("open"), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    });
 }
